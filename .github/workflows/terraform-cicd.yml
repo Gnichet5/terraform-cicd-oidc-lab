@@ -1,0 +1,295 @@
+# GitHub Actions Keyless OIDC Terraform CI/CD & Drift Detection Pipeline
+#
+# Repository Promotion Note:
+# In the standalone repository (`terraform-cicd-oidc-lab`), this file lives at
+# `.github/workflows/terraform-cicd.yml`.
+#
+# Optional Repository Variables (Settings -> Secrets and variables -> Actions -> Variables)
+# to enable live AWS stages (Stages 2-4 skip cleanly when unset, keeping Stage 1 green at $0 AWS cost):
+#   - AWS_TERRAFORM_PLAN_ROLE_ARN  : arn:aws:iam::<ACCOUNT_ID>:role/github-actions-terraform-plan-role (read-only)
+#   - AWS_TERRAFORM_APPLY_ROLE_ARN : arn:aws:iam::<ACCOUNT_ID>:role/github-actions-terraform-apply-role (environment:staging)
+#   - AWS_REGION                   : us-east-1
+#   - TF_STATE_BUCKET              : <your-unique-s3-tfstate-bucket>
+#
+# Zero static AWS credentials are stored in GitHub Secrets. Authentication relies
+# exclusively on short-lived STS tokens exchanged via GitHub OIDC (`id-token: write`).
+
+name: Terraform DevSecOps CI/CD (Keyless OIDC)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "scripts/**"
+      - "tests/**"
+      - "workflows/terraform-cicd.yml"
+      - ".github/workflows/terraform-cicd.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "scripts/**"
+      - "tests/**"
+      - "workflows/terraform-cicd.yml"
+      - ".github/workflows/terraform-cicd.yml"
+  schedule:
+    # Every Monday at 11:00 UTC (08:00 America/Bahia) for out-of-band drift detection
+    - cron: "0 11 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Manual execution mode"
+        required: true
+        default: "policy-only"
+        type: choice
+        options:
+          - policy-only
+          - drift-detection
+
+# Top-level least-privilege default permissions
+permissions:
+  contents: read
+
+# Prevent concurrent Terraform state writes; NEVER cancel an active apply mid-flight
+concurrency:
+  group: terraform-staging-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.10.5"
+  TF_WORKING_DIR: "infra/envs/staging"
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  policy-and-lint:
+    name: "1. DevSecOps Policy-as-Code & Terraform Validate"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Policy-as-Code Scanner (POL-001..POL-011)
+        run: python scripts/validate_iac_policies.py
+
+      - name: Run Policy Scanner Unit & Mutation Tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Check HCL Formatting
+        run: terraform fmt -check -recursive -diff infra/
+
+      - name: Validate Root Reference Config (offline)
+        working-directory: infra
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Validate Bootstrap OIDC Root Module (offline)
+        working-directory: infra/bootstrap-oidc
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Validate Staging Root Module (offline)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  plan-staging:
+    name: "2. Terraform Plan Staging (Read-Only OIDC Role)"
+    if: >
+      github.event_name == 'pull_request' &&
+      vars.AWS_TERRAFORM_PLAN_ROLE_ARN != '' &&
+      vars.TF_STATE_BUCKET != ''
+    needs: [policy-and-lint]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Read-Only Credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_TERRAFORM_PLAN_ROLE_ARN }}
+          role-session-name: gha-tf-plan-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init (Remote S3 State + Native Lockfile)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ vars.AWS_REGION || 'us-east-1' }}"
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan -input=false -no-color -out=tfplan
+          terraform show -json tfplan | python3 -c '
+          import json, sys
+          plan = json.load(sys.stdin)
+          counts = {"create": 0, "update": 0, "delete": 0, "replace": 0}
+          for rc in plan.get("resource_changes", []):
+              actions = rc.get("change", {}).get("actions", [])
+              if actions == ["create"]:
+                  counts["create"] += 1
+              elif actions == ["update"]:
+                  counts["update"] += 1
+              elif actions == ["delete"]:
+                  counts["delete"] += 1
+              elif set(actions) == {"create", "delete"}:
+                  counts["replace"] += 1
+          summary = "create={create} update={update} replace={replace} delete={delete}".format(**counts)
+          print(summary)
+          with open("plan-summary.txt", "w", encoding="utf-8") as fh:
+              fh.write(summary + "\n")
+          '
+
+      - name: Publish Sanitized Plan Summary to Job Summary & PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = fs.readFileSync('infra/envs/staging/plan-summary.txt', 'utf8').trim();
+            const body = [
+              '### Terraform Staging Plan (Read-Only Keyless OIDC)',
+              `- **Policy Gate:** \`POL-001..POL-011\` passed`,
+              `- **Planned Changes:** \`${summary}\``,
+              `- **Workflow Run:** [View full logs](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              '',
+              '_Sensitive plan attributes are intentionally omitted from PR comments._'
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+      - name: Upload Sanitized Plan Summary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-plan-summary-${{ github.run_id }}
+          path: ${{ env.TF_WORKING_DIR }}/plan-summary.txt
+          retention-days: 1
+
+  apply-staging:
+    name: "3. Terraform Apply Staging (Protected Environment OIDC Role)"
+    if: >
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.AWS_TERRAFORM_APPLY_ROLE_ARN != '' &&
+      vars.TF_STATE_BUCKET != ''
+    needs: [policy-and-lint]
+    runs-on: ubuntu-latest
+    # Configure GitHub Environment `staging` with Required Reviewers + `main` branch protection
+    environment: staging
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Apply Credentials via GitHub OIDC (Environment-Gated)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_TERRAFORM_APPLY_ROLE_ARN }}
+          role-session-name: gha-tf-apply-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ vars.AWS_REGION || 'us-east-1' }}"
+
+      - name: Generate and Apply Reviewed Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan -input=false -no-color -out=tfplan
+          terraform apply -input=false -no-color -auto-approve tfplan
+
+  drift-detection:
+    name: "4. Scheduled Drift Detection (Read-Only OIDC Role)"
+    if: >
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'drift-detection')) &&
+      vars.AWS_TERRAFORM_PLAN_ROLE_ARN != '' &&
+      vars.TF_STATE_BUCKET != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Read-Only Credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_TERRAFORM_PLAN_ROLE_ARN }}
+          role-session-name: gha-tf-drift-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ vars.AWS_REGION || 'us-east-1' }}"
+
+      - name: Detect Out-of-Band Console Drift
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          terraform plan -detailed-exitcode -input=false -no-color
+          EXIT_CODE=$?
+          set -e
+
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "## Drift Check: CLEAN" >> "$GITHUB_STEP_SUMMARY"
+            echo "Live AWS staging state matches Terraform configuration." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          elif [ "$EXIT_CODE" -eq 2 ]; then
+            echo "## Drift Check: DRIFT DETECTED (Exit Code 2)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Out-of-band console or CLI changes were detected in staging. Review logs and reconcile via Pull Request." >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          else
+            echo "## Drift Check: EXECUTION ERROR (Exit Code ${EXIT_CODE})" >> "$GITHUB_STEP_SUMMARY"
+            exit "$EXIT_CODE"
+          fi

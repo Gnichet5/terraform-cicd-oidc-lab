@@ -1,0 +1,122 @@
+=== Terraform Docker Validation & DevSecOps Policy Evidence ===
+Timestamp (UTC): 2026-12-27T21:54:37Z
+Image          : hashicorp/terraform:1.10.5
+
+--- 1. Terraform Version (Docker) ---
+Terraform v1.10.5
+on linux_amd64
+
+Your version of Terraform is out of date! The latest version
+is 1.17.3. You can update by downloading from https://www.terraform.io/downloads.html
+
+--- 2. Terraform Format Check (terraform fmt -check -recursive -diff infra/) ---
+
+--- 3. Terraform Init (backend=false) & Validate (infra, infra/bootstrap-oidc, infra/envs/staging) ---
+=== Validating infra ===
+Initializing provider plugins...
+- Finding hashicorp/aws versions matching "~> 5.0"...
+- Installing hashicorp/aws v5.100.0...
+- Installed hashicorp/aws v5.100.0 (signed by HashiCorp)
+Terraform has created a lock file .terraform.lock.hcl to record the provider
+selections it made above. Include this file in your version control repository
+so that Terraform can guarantee to make the same selections by default when
+you run "terraform init" in the future.
+
+Terraform has been successfully initialized!
+
+You may now begin working with Terraform. Try running "terraform plan" to see
+any changes that are required for your infrastructure. All Terraform commands
+should now work.
+
+If you ever set or change modules or backend configuration for Terraform,
+rerun this command to reinitialize your working directory. If you forget, other
+commands will detect it and remind you to do so if necessary.
+Success! The configuration is valid.
+
+=== Validating infra/bootstrap-oidc ===
+Initializing provider plugins...
+- Finding hashicorp/aws versions matching "~> 5.0"...
+- Installing hashicorp/aws v5.100.0...
+- Installed hashicorp/aws v5.100.0 (signed by HashiCorp)
+Terraform has created a lock file .terraform.lock.hcl to record the provider
+selections it made above. Include this file in your version control repository
+so that Terraform can guarantee to make the same selections by default when
+you run "terraform init" in the future.
+
+Terraform has been successfully initialized!
+
+You may now begin working with Terraform. Try running "terraform plan" to see
+any changes that are required for your infrastructure. All Terraform commands
+should now work.
+
+If you ever set or change modules or backend configuration for Terraform,
+rerun this command to reinitialize your working directory. If you forget, other
+commands will detect it and remind you to do so if necessary.
+Success! The configuration is valid.
+
+=== Validating infra/envs/staging ===
+Initializing modules...
+- compute in ../../modules/compute-ssm
+- vpc in ../../modules/vpc-cost-aware
+Initializing provider plugins...
+- Finding hashicorp/aws versions matching "~> 5.0"...
+- Installing hashicorp/aws v5.100.0...
+- Installed hashicorp/aws v5.100.0 (signed by HashiCorp)
+Terraform has created a lock file .terraform.lock.hcl to record the provider
+selections it made above. Include this file in your version control repository
+so that Terraform can guarantee to make the same selections by default when
+you run "terraform init" in the future.
+
+Terraform has been successfully initialized!
+
+You may now begin working with Terraform. Try running "terraform plan" to see
+any changes that are required for your infrastructure. All Terraform commands
+should now work.
+
+If you ever set or change modules or backend configuration for Terraform,
+rerun this command to reinitialize your working directory. If you forget, other
+commands will detect it and remind you to do so if necessary.
+Success! The configuration is valid.
+
+
+--- 4. Python DevSecOps Policy-as-Code Scanner (POL-001..POL-011) ---
+=== DevSecOps IaC Policy-as-Code Scanner (POL-001..POL-011) ===
+Root: C:\Users\guipe\OneDrive\Documents\terraform-cicd-oidc-lab
+Files scanned: 17 Terraform (.tf) | 1 Workflow (.yml/.yaml)
+
+Policy Summary:
+  [PASS] POL-001: Balanced HCL braces/quotes/heredocs and valid top-level block syntax
+  [PASS] POL-002: No hardcoded AWS access keys or secret keys anywhere in IaC/workflows
+  [PASS] POL-003: Security groups must never open SSH (22) or RDP (3389) to 0.0.0.0/0 or ::/0
+  [PASS] POL-004: Every aws_instance / launch template must enforce IMDSv2 (http_tokens = "required")
+  [PASS] POL-005: Root/EBS volumes must enforce encrypted = true and prefer gp3 over legacy gp2
+  [PASS] POL-006: GitHub OIDC IAM trust policy must validate both aud (sts.amazonaws.com) and scoped sub
+  [PASS] POL-007: IAM Allow policies must not grant wildcard admin (Action = "*" with Resource = "*")
+  [PASS] POL-008: AWS provider must define FinOps default_tags and constrain instance_type via validation
+  [PASS] POL-009: S3 remote state backend must enable encryption (encrypt = true) and use_lockfile = true
+  [PASS] POL-010: GitHub Actions workflows must use keyless OIDC (id-token: write + role-to-assume) without static AWS keys
+  [PASS] POL-011: Apply OIDC trust policy must be strictly pinned to an environment subject and never permit pull_request
+
+RESULT: PASS (0 policy violations)
+
+--- 5. Python Policy Scanner Unit & Mutation Tests ---
+test_pol001_detects_unbalanced_braces_and_unterminated_string (test_iac_policies.TestPolicyMutationDetection.test_pol001_detects_unbalanced_braces_and_unterminated_string) ... ok
+test_pol002_detects_hardcoded_aws_access_key (test_iac_policies.TestPolicyMutationDetection.test_pol002_detects_hardcoded_aws_access_key) ... ok
+test_pol003_detects_public_ssh_and_rdp_ingress (test_iac_policies.TestPolicyMutationDetection.test_pol003_detects_public_ssh_and_rdp_ingress) ... ok
+test_pol004_detects_missing_and_optional_imdsv2 (test_iac_policies.TestPolicyMutationDetection.test_pol004_detects_missing_and_optional_imdsv2) ... ok
+test_pol005_detects_unencrypted_and_legacy_gp2_ebs (test_iac_policies.TestPolicyMutationDetection.test_pol005_detects_unencrypted_and_legacy_gp2_ebs) ... ok
+test_pol006_detects_missing_sub_and_wildcard_sub_in_oidc (test_iac_policies.TestPolicyMutationDetection.test_pol006_detects_missing_sub_and_wildcard_sub_in_oidc) ... ok
+test_pol007_flags_wildcard_allow_but_permits_explicit_deny (test_iac_policies.TestPolicyMutationDetection.test_pol007_flags_wildcard_allow_but_permits_explicit_deny) ... ok
+test_pol008_detects_missing_finops_tags_and_missing_instance_validation (test_iac_policies.TestPolicyMutationDetection.test_pol008_detects_missing_finops_tags_and_missing_instance_validation) ... ok
+test_pol009_detects_s3_backend_missing_encryption_and_lockfile (test_iac_policies.TestPolicyMutationDetection.test_pol009_detects_s3_backend_missing_encryption_and_lockfile) ... ok
+test_pol010_detects_static_aws_keys_and_missing_oidc_in_workflow (test_iac_policies.TestPolicyMutationDetection.test_pol010_detects_static_aws_keys_and_missing_oidc_in_workflow) ... ok
+test_pol011_detects_pull_request_on_apply_oidc_role (test_iac_policies.TestPolicyMutationDetection.test_pol011_detects_pull_request_on_apply_oidc_role) ... ok
+test_cli_entrypoint_text_and_json_exit_zero (test_iac_policies.TestRealLabCompliance.test_cli_entrypoint_text_and_json_exit_zero) ... ok
+test_real_lab_passes_all_eleven_policies (test_iac_policies.TestRealLabCompliance.test_real_lab_passes_all_eleven_policies) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.210s
+
+OK
+
+=== ALL VALIDATIONS PASSED ===
